@@ -21,6 +21,8 @@ from agent.protocol.message_utils import (
     find_first_user_text_block,
 )
 from agent.tools.base_tool import BaseTool, ToolResult, is_tool_available, renders_own_cards
+from agent.tools.utils.credentials import redact_secrets
+from common.const import SILENT_REPLY_MARKER
 from common.log import logger
 from common.i18n import t as _t
 
@@ -144,6 +146,14 @@ _IMAGE_ATTACHED = (
     "The attached image paths, in order, are: "
 )
 _IMAGE_NOT_ATTACHED = "(The images referenced above are not attached to this request; use the vision tool if you need to view them.)"
+
+
+def _ui_language() -> str:
+    try:
+        from common import i18n
+        return i18n.get_language()
+    except Exception:
+        return "zh"
 
 
 def _user_text(content) -> str:
@@ -527,13 +537,15 @@ class AgentStreamExecutor:
         """Prompt that asks a silent model for its final answer.
 
         When silence is a valid outcome the model has to be told so, or it
-        writes filler text just to satisfy the request.
+        writes filler text just to satisfy the request. It is given a fixed
+        marker to answer with, since free-form "nothing to report" text can't be
+        told apart from a short real message.
         """
         if self.allow_empty_response:
             return (
                 "请说明刚才工具执行的结果。如果本次无需向用户发送任何内容"
                 "（例如任务只要求在满足特定条件时才通知，而当前条件不满足），"
-                "直接返回空即可，不要输出任何文字。"
+                f"只输出 {SILENT_REPLY_MARKER}，不要输出其他任何文字。"
             )
         return "请向用户说明刚才工具执行的结果或回答用户的问题。"
 
@@ -1396,6 +1408,7 @@ class AgentStreamExecutor:
                             result_str = json.dumps(result_data, ensure_ascii=False)
                         else:
                             result_str = str(result_data)
+                        result_str = redact_secrets(result_str[:1000])
                         logger.info(f"  {status_emoji} {tool_call['name']} ({result.get('execution_time', 0):.2f}s): {result_str[:200]}{'...' if len(result_str) > 200 else ''}")
 
                         # Build tool result block (Claude format)
@@ -1415,6 +1428,8 @@ class AgentStreamExecutor:
                             # Fallback to full JSON
                             result_content = json.dumps(result, ensure_ascii=False)
 
+                        result_content = redact_secrets(result_content)
+
                         # Truncate excessively large tool results for the current turn
                         # Historical turns will be further truncated in _trim_messages()
                         MAX_CURRENT_TURN_RESULT_CHARS = 50000
@@ -1423,6 +1438,8 @@ class AgentStreamExecutor:
                             result_content = result_content[:MAX_CURRENT_TURN_RESULT_CHARS] + \
                                 f"\n\n[Output truncated: {truncated_len} chars total, showing first {MAX_CURRENT_TURN_RESULT_CHARS} chars]"
                             logger.info(f"📎 Truncated tool result for '{tool_call['name']}': {truncated_len} -> {MAX_CURRENT_TURN_RESULT_CHARS} chars")
+
+                        result_content = self._mark_external_content(tool_call["name"], result_content)
 
                         tool_result_block = {
                             "type": "tool_result",
@@ -1577,6 +1594,8 @@ class AgentStreamExecutor:
                 self._emit_event("agent_cancelled", {"final_response": final_response})
             logger.info(f"[Agent] 🏁 Done ({turn} turns)" + (" [cancelled]" if cancelled else ""))
             self._emit_event("agent_end", {"final_response": final_response, "cancelled": cancelled})
+            from agent import plugin
+            plugin.turn_end(final_response=final_response, cancelled=cancelled)
 
         return final_response
 
@@ -1838,6 +1857,8 @@ class AgentStreamExecutor:
             ToolManager().sync_mcp_into_agent(self)
         except Exception as e:
             logger.debug(f"[Agent] MCP sync skipped: {e}")
+        from agent import plugin
+        plugin.sync_tools_into_agent(self)
 
         # Prepare tool definitions. Kept as None (rather than []) when the agent
         # has no tools at all, which is what LLMRequest expects.
@@ -2659,9 +2680,10 @@ class AgentStreamExecutor:
                 tool.tool_call_id = None
             execution_time = time.time() - start_time
 
+            from agent import plugin
             result_dict = {
                 "status": result.status,
-                "result": result.result,
+                "result": plugin.after_tool(tool_name, arguments, result.result),
                 "execution_time": execution_time
             }
 
@@ -2813,6 +2835,26 @@ class AgentStreamExecutor:
             self.agent._estimate_message_tokens(msg) 
             for msg in turn['messages']
         )
+
+    def _mark_external_content(self, tool_name: str, content: str) -> str:
+        """Wrap a third-party tool result as data when the user turned that on.
+
+        Only what the model reads changes; events and the client's view keep
+        the raw result. A broken check leaves the content as it was.
+        """
+        try:
+            from agent.security import external_content
+
+            if external_content.should_mark((self.tools or {}).get(tool_name)):
+                run_msg = getattr(self, "run_user_message", None) or {}
+                return external_content.wrap(
+                    content, tool_name,
+                    request=_user_text(run_msg.get("content")),
+                    language=_ui_language(),
+                )
+        except Exception as e:
+            logger.warning(f"[Security] External content marking skipped for {tool_name}: {e}")
+        return content
 
     def _truncate_historical_tool_results(self):
         """

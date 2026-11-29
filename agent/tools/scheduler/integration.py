@@ -9,6 +9,7 @@ import time
 import unicodedata
 from typing import Dict
 from config import conf
+from common.const import SILENT_REPLY_MARKER
 from common.log import logger
 from common.utils import expand_path
 from bridge.context import Context, ContextType
@@ -845,6 +846,19 @@ def _run_scheduled_task(
         )
         return False
 
+    # With background tasks on, an agent task runs on the task board instead,
+    # which records the run and delivers the result when it finishes.
+    if action_type == "agent_task":
+        try:
+            from agent.task.settings import is_enabled as tasks_enabled
+            if tasks_enabled():
+                from agent.task.runner import handoff_scheduled_task
+                if handoff_scheduled_task(task, agent_id, trigger=trigger):
+                    logger.info(f"[Scheduler] Task {task.get('id')}: handed to the task runner")
+                    return True
+        except Exception as e:
+            logger.warning(f"[Scheduler] Task hand-off failed, running inline: {e}")
+
     run = _record_scheduler_run(task, agent_id, trigger=trigger)
     sink: Dict[str, str] = {"run_id": run[1]} if run is not None else {}
     status = "done"
@@ -924,7 +938,13 @@ def _strip_invisible_chars(text: str) -> str:
 
 
 def _is_empty_scheduled_content(content) -> bool:
-    """True when a scheduled reply carries no visible content to deliver."""
+    """True when a scheduled reply carries no visible content to deliver.
+
+    That includes a reply that is only ``SILENT_REPLY_MARKER`` (optionally
+    quoted or fenced): the run's way of saying there is nothing to report.
+    Anything else around the marker is delivered, so a real alert is never
+    swallowed.
+    """
     if not content:
         return True
     if not isinstance(content, str):
@@ -950,7 +970,7 @@ def _is_empty_scheduled_content(content) -> bool:
                 break
         if text == prev:
             break
-    return not text
+    return not text or text.upper() == SILENT_REPLY_MARKER
 
 
 def _execute_agent_task(
@@ -989,7 +1009,9 @@ def _execute_agent_task(
             "这是一个定时任务的立即执行请求，当前已到执行时刻。"
             "请直接完成下面描述的任务并产出最终交付内容，"
             "无需复述、确认或讨论任务规则，不要输出任务指令或调试信息。"
-            "若执行失败，返回简洁明确的失败说明。\n\n"
+            "若执行失败，返回简洁明确的失败说明。"
+            "若任务只要求在满足特定条件时才通知，而当前条件不满足，"
+            f"只输出 {SILENT_REPLY_MARKER}，不要输出其他任何文字。\n\n"
             f"任务描述：\n{task_description}"
         )
 

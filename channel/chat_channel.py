@@ -220,7 +220,21 @@ class ChatChannel(Channel):
             session_id=context.get("session_id"),
         )
 
+    def _plugin_info(self, context: Context) -> dict:
+        return {
+            "channel_type": context.get("channel_type") or getattr(self, "channel_type", None),
+            "session_id": context.get("session_id"),
+            "is_group": bool(context.get("isgroup", False)),
+            "context": context,
+        }
+
     def _generate_reply(self, context: Context, reply: Reply = Reply()) -> Reply:
+        if context.type == ContextType.TEXT and isinstance(context.content, str):
+            from agent import plugin
+            handled = plugin.on_message(context.content, **self._plugin_info(context))
+            if handled["reply"] is not None:
+                return Reply(ReplyType.TEXT, handled["reply"])
+            context.content = handled["text"]
         e_context = PluginManager().emit_event(
             EventContext(
                 Event.ON_HANDLE_CONTEXT,
@@ -322,6 +336,8 @@ class ChatChannel(Channel):
 
     def _decorate_reply(self, context: Context, reply: Reply) -> Reply:
         if reply and reply.type:
+            from agent import plugin
+            reply = plugin.render_reply(reply, **self._plugin_info(context))
             e_context = PluginManager().emit_event(
                 EventContext(
                     Event.ON_DECORATE_REPLY,
@@ -578,6 +594,9 @@ class ChatChannel(Channel):
                 self._handle_steer_command(context, session_id, instruction)
                 self._release_claim(context, session_id)
                 return
+            if self._handle_approval_reply(context):
+                self._release_claim(context, session_id)
+                return
 
         with self.lock:
             if queue_key not in self.sessions:
@@ -589,6 +608,28 @@ class ChatChannel(Channel):
                 self.sessions[queue_key][0].putleft(context)  # 优先处理管理命令
             else:
                 self.sessions[queue_key][0].put(context)
+
+    def _handle_approval_reply(self, context: Context) -> bool:
+        """Settle an approval answered by chat ("通过 5"), or pass a reply
+        quoting a task's notice to that task; True when handled."""
+        try:
+            from agent.task.settings import is_enabled
+            if not is_enabled():
+                return False
+            from agent.task.commands import try_handle
+            text = try_handle(
+                context.content,
+                context.get("channel_type") or "",
+                str(context.get("receiver") or ""),
+                quoted=str(getattr(context.get("msg"), "quoted_content", "") or ""),
+            )
+        except Exception as e:
+            logger.warning(f"[chat_channel] Approval reply check failed: {e}")
+            return False
+        if text is None:
+            return False
+        self._send_reply(context, Reply(ReplyType.TEXT, text))
+        return True
 
     def _handle_cancel_command(self, context: Context, session_id: str) -> None:
         """Cancel any in-flight agent run for *session_id* and reply inline.
